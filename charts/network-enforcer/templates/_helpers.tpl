@@ -38,6 +38,36 @@ Create chart name and version as used by the chart label.
 {{- end }}
 
 {{/*
+Namespace for all namespaced resources of the chart.
+It is namespaceOverride, or the release namespace when namespaceOverride is empty.
+*/}}
+{{- define "network-enforcer.namespace" -}}
+{{- $override := .Values.namespaceOverride | default "" -}}
+{{- $override | default .Release.Namespace -}}
+{{- end -}}
+
+{{/*
+Registry prefix for the chart images, with a trailing "/".
+global.imageRegistry wins over the image.registry of the workload block.
+*/}}
+{{- define "system_default_registry" -}}
+{{- $global := .root.Values.global | default dict -}}
+{{- with $global.imageRegistry | default (include "network-enforcer._image" . | fromYaml).registry -}}
+{{- printf "%s/" . -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+network-enforcer._image renders the image map of the workload block as YAML,
+or an empty map when the block has no image.
+It takes the context dict of the workload helpers.
+*/}}
+{{- define "network-enforcer._image" -}}
+{{- $block := .workloadValues | default (index .root.Values .workload | default dict) -}}
+{{- toYaml ($block.image | default dict) -}}
+{{- end -}}
+
+{{/*
 Common labels
 */}}
 {{- define "network-enforcer.labels" -}}
@@ -46,6 +76,7 @@ helm.sh/chart: {{ include "network-enforcer.chart" . }}
 {{- if .Chart.AppVersion }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
+app.kubernetes.io/part-of: network-enforcer
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 
@@ -56,43 +87,6 @@ Selector labels
 app.kubernetes.io/name: {{ include "network-enforcer.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
-
-{{/*
-Pod labels for the controller Deployment.
-Chart-owned labels (selector labels, component, common labels) always win over
-user-supplied controller.podLabels, so overriding a reserved key such as
-app.kubernetes.io/name cannot desync the Pod template from spec.selector.
-*/}}
-{{- define "network-enforcer.controller.podLabels" -}}
-{{- $chartLabels := dict "app.kubernetes.io/component" "controller" -}}
-{{- $chartLabels = merge $chartLabels (include "network-enforcer.labels" . | fromYaml) -}}
-{{- $userLabels := default dict .Values.controller.podLabels -}}
-{{- toYaml (merge $chartLabels $userLabels) -}}
-{{- end -}}
-
-{{/*
-Print the image pull secrets in the expected format (an array of objects with one possible field, "name").
-Each entry of .Values.imagePullSecrets can be a plain string or a {name: ...} object.
-*/}}
-{{- define "network-enforcer.imagePullSecrets" }}
-    {{- $imagePullSecrets := list }}
-    {{- range . }}
-        {{- if kindIs "string" . }}
-            {{- $imagePullSecrets = append $imagePullSecrets (dict "name" .) }}
-        {{- else }}
-            {{- $imagePullSecrets = append $imagePullSecrets . }}
-        {{- end }}
-    {{- end }}
-    {{- toYaml $imagePullSecrets }}
-{{- end }}
-
-
-{{/*
-Name of the controller OTLP service used to reach the istio scraper.
-*/}}
-{{- define "network-enforcer.controller.istioService" -}}
-{{ include "network-enforcer.fullname" . }}-istio-otlp
-{{- end -}}
 
 {{/*
 Resolved provider name.
@@ -145,22 +139,6 @@ hubble-relay.kube-system.svc:80
 {{- end -}}
 
 {{/*
-Validated Istio OTLP port.
-Accepts configured int/string from controller.provider.istio.endpoint.
-*/}}
-{{- define "network-enforcer.controller.istioPort" -}}
-{{- $raw := include "network-enforcer.controller.providerEndpoint" . | trim -}}
-{{- if not (regexMatch "^[0-9]{1,5}$" $raw) -}}
-{{- fail (printf "controller.provider.istio.endpoint must be a numeric port when controller.provider.name=istio (got %q)" $raw) -}}
-{{- end -}}
-{{- $port := atoi $raw -}}
-{{- if or (lt $port 1) (gt $port 65535) -}}
-{{- fail (printf "controller.provider.istio.endpoint must be in range 1-65535 when controller.provider.name=istio (got %d)" $port) -}}
-{{- end -}}
-{{- $port -}}
-{{- end -}}
-
-{{/*
 Port the controller health/readiness probe endpoint binds to.
 Internal wiring: kept in a single place so the --health-probe-bind-address flag
 and the liveness/readiness probes cannot drift. Not user configurable.
@@ -203,16 +181,11 @@ Falls back to the chart CA Issuer when issuerRef.name is empty.
 {{- end -}}
 
 {{/*
-DNS SANs for the provider TLS certificate issued via CSI.
-Istio is a server hop, so the names must match the istio-otlp Service.
-Cilium's client certificate only has to sit in Cilium's own name space.
+DNS SANs for the provider TLS client certificate issued via CSI.
+Cilium's client certificate uses its own service identity; Calico uses the controller identity.
 */}}
 {{- define "network-enforcer.provider.tls.dnsNames" -}}
-{{- $provider := include "network-enforcer.provider.name" . -}}
-{{- if eq $provider "istio" -}}
-{{- $svc := include "network-enforcer.controller.istioService" . -}}
-{{- printf "%s,%s.%s,%s.%s.svc,%s.%s.svc.%s" $svc $svc .Release.Namespace $svc .Release.Namespace $svc .Release.Namespace .Values.kubernetesClusterDomain -}}
-{{- else if eq $provider "cilium" -}}
+{{- if eq (include "network-enforcer.provider.name" . | trim) "cilium" -}}
 network-enforcer.hubble-relay.cilium.io
 {{- else -}}
 {{ include "network-enforcer.fullname" . }}-controller-manager
@@ -271,12 +244,6 @@ Validate provider TLS values and fail at template time.
 {{- end -}}
 {{- if and (eq $mode "existingSecret") (not $secret.name) -}}
 {{- fail (printf "%s.existingSecret.name is required when %s.mode=existingSecret" $path $path) -}}
-{{- end -}}
-{{/*
-Istio is a TLS server, so it needs tls.crt/tls.key mounted: only a same-namespace Secret or issuer CSI works.
-*/}}
-{{- if and (eq $provider "istio") (eq (include "network-enforcer.provider.tls.apiSecret" . | trim) "true") -}}
-{{- fail (printf "%s.existingSecret.namespace cannot be set when controller.provider.name=istio; the Istio scraper is a TLS server and needs tls.crt/tls.key mounted in the pod" $path) -}}
 {{- end -}}
 {{- if and (eq $mode "insecure") $tls.serverName -}}
 {{- fail (printf "%s.serverName is not accepted when %s.mode=insecure" $path $path) -}}
@@ -349,143 +316,9 @@ Volumes for provider TLS material.
       csi.cert-manager.io/issuer-group: {{ $issuer.group }}
       {{- end }}
       csi.cert-manager.io/dns-names: {{ include "network-enforcer.provider.tls.dnsNames" . }}
-{{- else if and (eq $mode "existingSecret") $secret.name (not $secret.namespace) }}
-- name: provider-tls
-  secret:
-    secretName: {{ $secret.name }}
-{{- end -}}
-{{- end -}}
-
-{{/*
-Certificate directory for the shipped OTel collector's own (server-side) mTLS
-keys, mounted via cert-manager CSI.
-*/}}
-{{- define "network-enforcer.otelCollector.certDir" -}}
-/etc/otel-collector/certs
-{{- end -}}
-
-{{/*
-CA certificate path used by the controller when sending OTLP logs to the
-shipped in-cluster collector.
-*/}}
-{{- define "network-enforcer.otel.caCertDir" -}}
-/tmp/otel-collector-certs
-{{- end -}}
-{{- define "network-enforcer.otel.caCertPath" -}}
-{{ include "network-enforcer.otel.caCertDir" . }}/ca.crt
-{{- end -}}
-
-
-{{/*
-Print the otel environment variable settings.
-*/}}
-{{- define "network-enforcer.otel.config.env" }}
-{{- if eq .Values.telemetry.collectorStrategy "default" }}
-- name: OTEL_EXPORTER_OTLP_ENDPOINT
-  value: https://{{ include "network-enforcer.fullname" . }}-otel-collector.{{ .Release.Namespace }}.svc.cluster.local:4317
-- name: OTEL_EXPORTER_OTLP_PROTOCOL
-  value: grpc
-- name: OTEL_EXPORTER_OTLP_CERTIFICATE
-  value: {{ include "network-enforcer.otel.caCertPath" . }}
-{{- else if eq .Values.telemetry.collectorStrategy "external" }}
-- name: OTEL_EXPORTER_OTLP_ENDPOINT
-  value: {{ .Values.telemetry.externalCollector.endpoint }}
-- name: OTEL_EXPORTER_OTLP_PROTOCOL
-  value: {{ .Values.telemetry.externalCollector.protocol }}
-{{- if .Values.telemetry.externalCollector.otelCollectorCertificateSecret }}
-- name: OTEL_EXPORTER_OTLP_CERTIFICATE
-  value: {{ include "network-enforcer.otel.caCertPath" . }}
-{{- else }}
-- name: OTEL_EXPORTER_OTLP_INSECURE
-  value: "true"
-{{- end }}
-{{- if .Values.telemetry.externalCollector.otelCollectorClientCertificateSecret }}
-- name: OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE
-  value: /tmp/otel-collector-client-certs/tls.crt
-- name: OTEL_EXPORTER_OTLP_CLIENT_KEY
-  value: /tmp/otel-collector-client-certs/tls.key
-{{- end }}
-{{- end }}
-{{- end }}
-
-{{/*
-Print the otel volumeMounts settings.
-The strategy gate mirrors network-enforcer.otel.config.volumes so mounts and
-volumes are always emitted (or omitted) as a pair.
-*/}}
-{{- define "network-enforcer.otel.config.volumeMounts" }}
-{{- if or (eq .Values.telemetry.collectorStrategy "default") (and (eq .Values.telemetry.collectorStrategy "external") .Values.telemetry.externalCollector.otelCollectorCertificateSecret) }}
-- name: otel-collector-ca-cert
-  mountPath: {{ include "network-enforcer.otel.caCertDir" . }}
-  readOnly: true
-{{- end }}
-{{- if and (eq .Values.telemetry.collectorStrategy "external") .Values.telemetry.externalCollector.otelCollectorClientCertificateSecret }}
-- name: otel-collector-client-cert
-  mountPath: /tmp/otel-collector-client-certs
-  readOnly: true
-{{- end }}
-{{- end }}
-
-{{/*
-Print the otel volumes settings.
-*/}}
-{{- define "network-enforcer.otel.config.volumes" }}
-{{- if eq .Values.telemetry.collectorStrategy "default" }}
-- name: otel-collector-ca-cert
-  secret:
-    secretName: {{ include "network-enforcer.caSecretName" . }}
-    items:
-    - key: ca.crt
-      path: ca.crt
-{{- end }}
-{{- if and (eq .Values.telemetry.collectorStrategy "external") .Values.telemetry.externalCollector.otelCollectorCertificateSecret }}
-- name: otel-collector-ca-cert
-  secret:
-    secretName: {{ .Values.telemetry.externalCollector.otelCollectorCertificateSecret }}
-{{- end }}
-{{- if and (eq .Values.telemetry.collectorStrategy "external") .Values.telemetry.externalCollector.otelCollectorClientCertificateSecret }}
-- name: otel-collector-client-cert
-  secret:
-    secretName: {{ .Values.telemetry.externalCollector.otelCollectorClientCertificateSecret }}
-{{- end }}
-{{- end }}
-
-{{/*
-Volume mounts for the Istio fluent-bit client certificate.
-*/}}
-{{- define "network-enforcer.istio.fluentBit.tls.volumeMounts" -}}
-{{- include "network-enforcer.provider.tls.validate" . -}}
-{{- $mode := include "network-enforcer.provider.tls.mode" . | trim -}}
-{{- if or (eq $mode "issuer") (and (eq $mode "existingSecret") (ne (include "network-enforcer.provider.tls.apiSecret" . | trim) "true")) }}
-- name: provider-tls
-  mountPath: {{ include "network-enforcer.provider.tls.certDir" . }}
-  readOnly: true
-{{- end -}}
-{{- end -}}
-
-{{/*
-Volumes for the Istio fluent-bit client certificate.
-Issuer mode uses cert-manager CSI with a per-Pod client cert. A same-namespace
-existingSecret is mounted as-is.
-*/}}
-{{- define "network-enforcer.istio.fluentBit.tls.volumes" -}}
-{{- include "network-enforcer.provider.tls.validate" . -}}
-{{- $mode := include "network-enforcer.provider.tls.mode" . | trim -}}
-{{- $tls := include "network-enforcer.provider.tls.values" . | fromJson -}}
-{{- $issuer := default dict $tls.issuerRef -}}
-{{- $secret := default dict $tls.existingSecret -}}
-{{- if eq $mode "issuer" }}
-- name: provider-tls
-  csi:
-    driver: "csi.cert-manager.io"
-    readOnly: true
-    volumeAttributes:
-      csi.cert-manager.io/issuer-name: {{ include "network-enforcer.provider.tls.issuerName" . }}
-      csi.cert-manager.io/issuer-kind: {{ default "Issuer" $issuer.kind }}
-      {{- if $issuer.group }}
-      csi.cert-manager.io/issuer-group: {{ $issuer.group }}
+      {{- with (default dict .Values.controller.containerSecurityContext).runAsGroup }}
+      csi.cert-manager.io/fs-group: {{ . | quote }}
       {{- end }}
-      csi.cert-manager.io/dns-names: {{ include "network-enforcer.fullname" . }}-istio-fluent-bit
 {{- else if and (eq $mode "existingSecret") $secret.name (not $secret.namespace) }}
 - name: provider-tls
   secret:
@@ -501,4 +334,225 @@ Certificate helpers for mTLS (CA issuer and secret share a name).
 {{- end -}}
 {{- define "network-enforcer.caSecretName" -}}
 {{ include "network-enforcer.fullname" . }}-ca
+{{- end -}}
+{{- define "network-enforcer.grpc.certDir" -}}
+/etc/network-enforcer/certs
+{{- end -}}
+
+{{/*
+Values of the workloads
+
+The workload templates read their values through the public helpers below.
+Each public helper takes a context dict:
+  root:      the root context ($)
+  workload:  the name of the workload block in .Values: "controller" or "agent"
+  component: the value of the app.kubernetes.io/component label, for example "controller"
+A context dict can also have:
+  fixedWorkloadLabels: a map of extra fixed labels for the workload resource
+                       (not the pod), for example the control-plane label.
+
+A template builds the context dict once:
+  {{- $ctx := dict "root" $ "workload" "controller" "component" "controller" }}
+
+Each public helper reads one key with one private helper. The private helper sets the rule:
+  network-enforcer._scalar: the workload value, else the common value, else the global value.
+  network-enforcer._list:   the same rule as network-enforcer._scalar, for a list.
+  network-enforcer._map:    the global, common, and workload maps merged. The workload wins on a duplicate key.
+  network-enforcer._concat: the global, common, and workload lists, in this order.
+An empty value ("", [] or {}) counts as unset.
+The image registry and the pull policy of a workload are in its image map:
+  system_default_registry (above): global.imageRegistry, else the workload image.registry.
+  network-enforcer.imagePullPolicy: the workload image.pullPolicy, else common.imagePullPolicy,
+                                    else global.imagePullPolicy.
+
+The private helpers take dict "ctx" <context dict> "key" <key>.
+A key with a dot, for example "serviceAccount.annotations", reads a nested map.
+Templates do not call the private helpers.
+*/}}
+
+{{/*
+network-enforcer._levels renders a YAML list with three items:
+the value of the key in global, in common, and in the workload block.
+The other private helpers decode this list, so they work on copies of .Values.
+*/}}
+{{- define "network-enforcer._levels" -}}
+{{- $values := .ctx.root.Values -}}
+{{- $workload := .ctx.workloadValues | default (index $values .ctx.workload | default dict) -}}
+{{- $blocks := list ($values.global | default dict) ($values.common | default dict) $workload -}}
+{{- $out := list -}}
+{{- range $block := $blocks -}}
+{{- $value := $block -}}
+{{- range $part := splitList "." $.key -}}
+{{- $value = index ($value | default dict) $part -}}
+{{- end -}}
+{{- $out = append $out $value -}}
+{{- end -}}
+{{- toYaml $out -}}
+{{- end -}}
+
+{{- define "network-enforcer._scalar" -}}
+{{- $l := include "network-enforcer._levels" . | fromYamlArray -}}
+{{- index $l 2 | default (index $l 1) | default (index $l 0) | default "" -}}
+{{- end -}}
+
+{{- define "network-enforcer._list" -}}
+{{- $l := include "network-enforcer._levels" . | fromYamlArray -}}
+{{- toYaml (index $l 2 | default (index $l 1) | default (index $l 0) | default list) -}}
+{{- end -}}
+
+{{- define "network-enforcer._map" -}}
+{{- $l := include "network-enforcer._levels" . | fromYamlArray -}}
+{{- toYaml (mergeOverwrite (dict) (index $l 0 | default dict) (index $l 1 | default dict) (index $l 2 | default dict)) -}}
+{{- end -}}
+
+{{- define "network-enforcer._concat" -}}
+{{- $l := include "network-enforcer._levels" . | fromYamlArray -}}
+{{- toYaml (concat (index $l 0 | default list) (index $l 1 | default list) (index $l 2 | default list)) -}}
+{{- end -}}
+
+{{/*
+network-enforcer._field renders "<name>:" and the value as YAML.
+It renders nothing when the value is empty.
+It takes dict "name" <field name> "value" <value>.
+*/}}
+{{- define "network-enforcer._field" -}}
+{{- with .value -}}
+{{ $.name }}:
+  {{- toYaml . | nindent 2 }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+network-enforcer._labels renders "labels:" with the merged map of the key
+and the fixed chart labels. The fixed chart labels win on a duplicate key.
+It takes dict "ctx" <context dict> "key" <key> and an optional "fixed" map
+of extra fixed labels.
+*/}}
+{{- define "network-enforcer._labels" -}}
+{{- $labels := include "network-enforcer._map" . | fromYaml -}}
+{{- $fixed := include "network-enforcer.labels" .ctx.root | fromYaml -}}
+{{- $_ := set $fixed "app.kubernetes.io/component" .ctx.component -}}
+{{- $fixed = mergeOverwrite $fixed (.fixed | default dict) -}}
+labels:
+  {{- toYaml (mergeOverwrite $labels $fixed) | nindent 2 }}
+{{- end -}}
+
+{{/* Public helpers that render a bare value. */}}
+
+{{- define "network-enforcer.imagePullPolicy" -}}
+{{- $l := include "network-enforcer._levels" (dict "ctx" . "key" "imagePullPolicy") | fromYamlArray -}}
+{{- (include "network-enforcer._image" . | fromYaml).pullPolicy | default (index $l 1) | default (index $l 0) | default "" -}}
+{{- end -}}
+
+{{- define "network-enforcer.logLevel" -}}
+{{- include "network-enforcer._scalar" (dict "ctx" . "key" "logLevel") -}}
+{{- end -}}
+
+{{/* Public helpers that render a whole field, or nothing when the value is empty. */}}
+
+{{/*
+network-enforcer.priorityClassName renders "priorityClassName:".
+The name is the workload value, else common, else global.
+When none is set, the controller and agent DaemonSets use priorityClass.name.
+*/}}
+{{- define "network-enforcer.priorityClassName" -}}
+{{- $name := include "network-enforcer._scalar" (dict "ctx" . "key" "priorityClassName") -}}
+{{- if and (not $name) (has .workload (list "controller" "agent")) -}}
+{{- $name = .root.Values.priorityClass.name | default "" -}}
+{{- end -}}
+{{- with $name -}}
+priorityClassName: {{ . | quote }}
+{{- end -}}
+{{- end -}}
+
+{{- define "network-enforcer.tolerations" -}}
+{{- include "network-enforcer._field" (dict "name" "tolerations" "value" (include "network-enforcer._list" (dict "ctx" . "key" "tolerations") | fromYamlArray)) -}}
+{{- end -}}
+
+{{- define "network-enforcer.topologySpreadConstraints" -}}
+{{- include "network-enforcer._field" (dict "name" "topologySpreadConstraints" "value" (include "network-enforcer._list" (dict "ctx" . "key" "topologySpreadConstraints") | fromYamlArray)) -}}
+{{- end -}}
+
+{{- define "network-enforcer.extraEnvFrom" -}}
+{{- include "network-enforcer._field" (dict "name" "envFrom" "value" (include "network-enforcer._list" (dict "ctx" . "key" "extraEnvFrom") | fromYamlArray)) -}}
+{{- end -}}
+
+{{- define "network-enforcer.nodeSelector" -}}
+{{- include "network-enforcer._field" (dict "name" "nodeSelector" "value" (include "network-enforcer._map" (dict "ctx" . "key" "nodeSelector") | fromYaml)) -}}
+{{- end -}}
+
+{{- define "network-enforcer.affinity" -}}
+{{- include "network-enforcer._field" (dict "name" "affinity" "value" (include "network-enforcer._map" (dict "ctx" . "key" "affinity") | fromYaml)) -}}
+{{- end -}}
+
+{{- define "network-enforcer.workloadAnnotations" -}}
+{{- include "network-enforcer._field" (dict "name" "annotations" "value" (include "network-enforcer._map" (dict "ctx" . "key" "annotations") | fromYaml)) -}}
+{{- end -}}
+
+{{/*
+network-enforcer.podAnnotations renders "annotations:" for the pod template.
+It takes the context dict and an optional "fixedPodAnnotations" map in it.
+The fixed annotations win on a duplicate key.
+*/}}
+{{- define "network-enforcer.podAnnotations" -}}
+{{- $annotations := include "network-enforcer._map" (dict "ctx" . "key" "podAnnotations") | fromYaml -}}
+{{- $annotations = mergeOverwrite $annotations (.fixedPodAnnotations | default dict) -}}
+{{- include "network-enforcer._field" (dict "name" "annotations" "value" $annotations) -}}
+{{- end -}}
+
+{{- define "network-enforcer.serviceAccountAnnotations" -}}
+{{- include "network-enforcer._field" (dict "name" "annotations" "value" (include "network-enforcer._map" (dict "ctx" . "key" "serviceAccount.annotations") | fromYaml)) -}}
+{{- end -}}
+
+{{- define "network-enforcer.workloadLabels" -}}
+{{- include "network-enforcer._labels" (dict "ctx" . "key" "labels" "fixed" .fixedWorkloadLabels) -}}
+{{- end -}}
+
+{{- define "network-enforcer.podLabels" -}}
+{{- include "network-enforcer._labels" (dict "ctx" . "key" "podLabels") -}}
+{{- end -}}
+
+{{/*
+network-enforcer.imagePullSecrets renders "imagePullSecrets:" with the global,
+common, and workload lists, in this order.
+Each item is a Secret name or a map with a name key. The helper renders a
+name as a map. It skips an item with an empty or missing name.
+It keeps an item of any other type, and Kubernetes rejects it.
+*/}}
+{{- define "network-enforcer.imagePullSecrets" -}}
+{{- $secrets := list -}}
+{{- range include "network-enforcer._concat" (dict "ctx" . "key" "imagePullSecrets") | fromYamlArray -}}
+{{- if kindIs "string" . -}}
+{{- if . -}}
+{{- $secrets = append $secrets (dict "name" .) -}}
+{{- end -}}
+{{- else if kindIs "map" . -}}
+{{- if .name -}}
+{{- $secrets = append $secrets . -}}
+{{- end -}}
+{{- else -}}
+{{- $secrets = append $secrets . -}}
+{{- end -}}
+{{- end -}}
+{{- include "network-enforcer._field" (dict "name" "imagePullSecrets" "value" $secrets) -}}
+{{- end -}}
+
+{{/* Public helpers that render list entries, or nothing when the list is empty. */}}
+
+{{- define "network-enforcer.extraEnv" -}}
+{{- with include "network-enforcer._concat" (dict "ctx" . "key" "extraEnv") | fromYamlArray -}}
+{{- toYaml . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "network-enforcer.extraVolumes" -}}
+{{- with include "network-enforcer._concat" (dict "ctx" . "key" "extraVolumes") | fromYamlArray -}}
+{{- toYaml . -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "network-enforcer.extraVolumeMounts" -}}
+{{- with include "network-enforcer._concat" (dict "ctx" . "key" "extraVolumeMounts") | fromYamlArray -}}
+{{- toYaml . -}}
+{{- end -}}
 {{- end -}}

@@ -21,9 +21,9 @@ maintainers:
 # This is the chart version. This version number should be incremented each time you make changes
 # to the chart and its templates, including the app version.
 # Versions are expected to follow Semantic Versioning (https://semver.org/)
-version: 0.1.4
+version: 0.2.1
 # This is the version of Network Enforcer
-appVersion: v0.4.0
+appVersion: v0.5.0
 
 annotations:
   # required ones:
@@ -40,7 +40,7 @@ annotations:
   catalog.cattle.io/requests-cpu: "500m"
   catalog.cattle.io/requests-memory: "128Mi"
   # ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1) requires Kubernetes 1.30+
-  catalog.cattle.io/rancher-version: ">= 2.9.1-0 <= 2.15.100-0" # Chart will only be available for users in the specified Rancher version(s). This _must_ use build metadata or it won't work correctly for future RC's.
+  catalog.cattle.io/rancher-version: ">= 2.9.1-0 <= 2.16.100-0" # Chart will only be available for users in the specified Rancher version(s). This _must_ use build metadata or it won't work correctly for future RC's.
   # Valid values for the following annotation include: `cluster-tool`, `app` or `cluster-template`
   # See the Cluster Tools section to learn more about when to set this value to `cluster-tool`.
   catalog.cattle.io/type: cluster-tool
@@ -50,8 +50,6 @@ annotations:
   # Reference: https://artifacthub.io/docs/topics/annotations/helm/
   artifacthub.io/images: |
     - name: controller
-      image: ghcr.io/kubewarden/network-enforcer/controller:v0.4.0
-    - name: otel-collector
-      image: otel/opentelemetry-collector-contrib:0.164.0
-    - name: fluent-bit
-      image: fluent/fluent-bit:5.1.5
+      image: ghcr.io/kubewarden/network-enforcer/controller:v0.5.0
+    - name: ztunnel-log-reader
+      image: ghcr.io/kubewarden/network-enforcer/agent:v0.5.0
