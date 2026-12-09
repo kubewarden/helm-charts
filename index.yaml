@@ -16989,6 +16989,47 @@ entries:
   - annotations:
       artifacthub.io/images: |
         - name: controller
+          image: ghcr.io/kubewarden/network-enforcer/controller:v0.5.0
+        - name: ztunnel-log-reader
+          image: ghcr.io/kubewarden/network-enforcer/agent:v0.5.0
+      catalog.cattle.io/certified: rancher
+      catalog.cattle.io/display-name: NetworkEnforcer
+      catalog.cattle.io/namespace: cattle-network-enforcer-system
+      catalog.cattle.io/os: linux
+      catalog.cattle.io/provides-gvr: workloadnetworkpolicies.networkenforcer.kubewarden.io/v1alpha1
+      catalog.cattle.io/rancher-version: '>= 2.9.1-0 <= 2.16.100-0'
+      catalog.cattle.io/release-name: rancher-network-enforcer
+      catalog.cattle.io/requests-cpu: 500m
+      catalog.cattle.io/requests-memory: 128Mi
+      catalog.cattle.io/type: cluster-tool
+      catalog.cattle.io/ui-component: network-enforcer
+    apiVersion: v2
+    appVersion: v0.5.0
+    created: "2026-12-09T02:20:34.850312572Z"
+    description: A security Network Enforcer for Kubernetes.
+    digest: 008beb87447c2bd23cee8ad7b3023e079f36071eecea5d63d53b14e91ffcdcdc
+    home: https://www.kubewarden.io/
+    icon: https://www.kubewarden.io/images/icon-kubewarden.svg
+    keywords:
+    - Kubewarden
+    - Security
+    - Infrastructure
+    - NetworkEnforcer
+    - NetworkPolicy
+    - Observability
+    kubeVersion: '>= 1.31.0-0'
+    maintainers:
+    - email: cncf-kubewarden-maintainers@lists.cncf.io
+      name: Kubewarden Maintainers
+      url: https://github.com/orgs/kubewarden/teams/maintainers
+    name: network-enforcer
+    type: application
+    urls:
+    - https://github.com/kubewarden/helm-charts/releases/download/network-enforcer-0.2.1/network-enforcer-0.2.1.tgz
+    version: 0.2.1
+  - annotations:
+      artifacthub.io/images: |
+        - name: controller
           image: ghcr.io/kubewarden/network-enforcer/controller:v0.4.0
         - name: otel-collector
           image: otel/opentelemetry-collector-contrib:0.164.0
@@ -18390,4 +18431,4 @@ entries:
     urls:
     - https://github.com/kubewarden/helm-charts/releases/download/sbomscanner-0.7.0/sbomscanner-0.7.0.tgz
     version: 0.7.0
-generated: "2026-11-25T20:59:17.989839139Z"
+generated: "2026-12-09T02:20:34.850926526Z"
