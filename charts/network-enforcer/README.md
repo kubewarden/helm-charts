@@ -28,8 +28,8 @@ It operates in three phases:
 
 The project is built around a Kubernetes controller that manages the proposal
 and policy lifecycle. The controller reads flow telemetry from the configured
-data-plane provider: Istio ambient (ztunnel and fluent-bit), Calico Goldmane,
-or Cilium Hubble Relay.
+data-plane provider: Istio ambient, Calico Goldmane, or Cilium Hubble Relay.
+For Istio, the chart deploys a per-node agent that reads ztunnel logs.
 
 The design documents are in the
 [RFCs](https://github.com/kubewarden/network-enforcer/tree/main/docs/rfc).
@@ -51,6 +51,11 @@ The full documentation is available at
 Network Enforcer is deployed with a Helm chart. The chart is published at
 https://charts.kubewarden.io.
 
+To check whether a published chart includes the Istio agent, look for
+`controller.provider.istio.agent` in `helm show values kubewarden/network-enforcer`.
+The [0.5 quick start](https://docs.kubewarden.io/network-enforcer/0.5/en/quickstart.html)
+uses the development chart and matching images.
+
 The chart needs Kubernetes 1.31 or later. The cluster must run one of the
 supported data-plane providers: Istio ambient, Calico with Goldmane, or Cilium
 with Hubble Relay. See
@@ -63,9 +68,9 @@ in the cluster. The
 [Quick Start](https://docs.kubewarden.io/network-enforcer/latest/en/installation/quickstart.html)
 shows how to install them.
 
-Network Enforcer ships with a standalone OTEL collector Deployment that handles
-violation metrics and events forwarding. No external OpenTelemetry Collector is
-needed for a basic setup.
+The chart does not deploy an OpenTelemetry collector. The controller exports
+violation events to a collector that you deploy. To turn on the export, set
+`global.otel.endpoint`.
 
 ```sh
 helm repo add kubewarden https://charts.kubewarden.io
@@ -91,25 +96,30 @@ kubectl get pods -n network-enforcer
 The top-level keys of
 [`values.yaml`](https://github.com/kubewarden/network-enforcer/blob/main/charts/network-enforcer/values.yaml):
 
-| Key                   | Description                                                                                |
-| --------------------- | ------------------------------------------------------------------------------------------ |
-| `controller`          | The controller Deployment: image, resources, security context, scheduling, log level.      |
-| `controller.provider` | The data-plane provider (`istio`, `cilium`, `calico`), and per-provider endpoint/TLS settings. |
-| `telemetry`           | The OTEL collector strategy: `none`, `default` (bundled collector), or `external`. The bundled collector also has `resources`, `tolerations`, `nodeSelector`, and `affinity` keys. |
-| `imagePullSecrets`    | Secrets with private registry credentials.                                                 |
-| `nameOverride`        | Replaces the chart name in the generated resource names.                                   |
-| `fullnameOverride`    | Replaces the whole `<release>-<chart>` prefix in the generated resource names.             |
+| Key                       | Description                                                                                                 |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `namespaceOverride`       | The namespace of the chart resources. If it is empty, the chart uses the release namespace.                 |
+| `global`                  | The values for all workloads: registry, pull secrets, log level, labels, scheduling, extra env, `otel`.     |
+| `otel`                    | The telemetry export of this chart. A key that is set here wins over the workload `otel` and `global.otel`. |
+| `controller`              | The controller Deployment: image, replicas, resources, security context, PodDisruptionBudget.               |
+| `controller.provider`     | The data-plane provider (`istio`, `cilium`, `calico`), and per-provider endpoint/TLS settings where applicable. |
+| `controller.provider.istio.agent` | Istio ztunnel log reader DaemonSet settings, enabled by default only for Istio. The controller uses authenticated mTLS by default even when local deployment is disabled. |
+| `kubernetesClusterDomain` | The DNS domain of the cluster.                                                                              |
+| `learning`                | The `namespaceSelector` that limits the namespaces where learning writes proposals. Set it to `null` to disable learning. |
+| `priorityClass`           | The PriorityClass shared by the controller and agent pods. A `priorityClassName` overrides it.              |
+| `nameOverride`            | Replaces the chart name in the generated resource names.                                                    |
+| `fullnameOverride`        | Replaces the whole `<release>-<chart>` prefix in the generated resource names.                              |
 
 ### Provider endpoint and TLS
 
-`controller.provider.name` selects which provider is active. Endpoint, TLS, and
-other provider-specific settings live under that provider's own tree
-(`controller.provider.istio`, `.cilium`, `.calico`). Only the active tree is
-applied; values under inactive providers are ignored.
+`controller.provider.name` selects which provider is active. Provider endpoint
+and TLS settings live under the selected provider's tree where applicable.
+Istio uses the nested `controller.provider.istio.agent.grpcPort` for the agent
+pull port and chart-managed CSI mTLS.
 
-| Provider | Default endpoint | Default TLS mode | Default material |
-| -------- | ---------------- | ---------------- | ---------------- |
-| `istio` | `4317` | `issuer` | chart CA Issuer |
+| Provider | Default endpoint or port | Default TLS mode | Default material |
+| -------- | ----------------------- | ---------------- | ---------------- |
+| `istio` | agent pull port `50052` (`controller.provider.istio.agent.grpcPort`) | chart-managed mTLS | shared chart CA and per-agent CSI certificate |
 | `cilium` | `hubble-relay.kube-system.svc:443` | `existingSecret` | `kube-system/hubble-relay-client-certs`, server name `ui.hubble-relay.cilium.io` |
 | `calico` | `goldmane.calico-system.svc:7443` | `existingSecret` | `calico-system/goldmane-key-pair` + `goldmane-ca-bundle` (CA key `tigera-ca-bundle.crt`) |
 
@@ -125,27 +135,96 @@ The controller serves a validating admission webhook for
 
 ### Scheduling
 
-`controller`, `controller.provider.istio.fluentBit`, and `telemetry.defaultCollector`
-each have their own `resources`, `tolerations`, `nodeSelector`, and `affinity` keys.
+The `global` block sets `tolerations`, `nodeSelector`, `affinity`, and the
+other scheduling keys for all workloads. The `controller` and
+`controller.provider.istio.agent` blocks accept the same keys. A value in a
+workload block replaces the value in `global`.
 
-The `istio-fluent-bit` DaemonSet must run on every node that runs the Istio
-ambient `ztunnel` DaemonSet. This includes nodes with taints, for example
-control-plane nodes. The DaemonSet reads `ztunnel` logs from the node's
-filesystem. It needs a pod on each node where `ztunnel` runs.
+The ztunnel log reader reads logs from the node's filesystem and needs a pod
+on every node running Istio's ambient `ztunnel` DaemonSet, including tainted
+nodes such as control-plane nodes. Its default `Exists` toleration matches
+ztunnel, but custom tolerations, node selectors, or affinity can leave ztunnel
+nodes uncovered.
 
-`ztunnel` tolerates all taints by default.
-`controller.provider.istio.fluentBit.tolerations` uses the same default
-(`- operator: Exists`). If you set this value to `[]`, fluent-bit no longer
-tolerates any taint. The fluent-bit pod is then missing from each tainted
-node that `ztunnel` still runs on. The chart does not collect logs from
-`ztunnel` on those nodes.
+`controller.provider.istio.agent.tolerations` replaces
+`common.tolerations` and `global.tolerations`. Set a workload's
+tolerations to `[]` to fall back to `common.tolerations`, then
+`global.tolerations`. If those are also empty, the workload no longer tolerates
+taints and cannot collect logs from ztunnel on tainted nodes.
 
-The `controller` Deployment and the `telemetry.defaultCollector` Deployment
-have no tolerations by default. Set `controller.tolerations` or
-`telemetry.defaultCollector.tolerations` to schedule these Deployments onto
-tainted nodes.
+The log reader uses the chart's high-priority shared PriorityClass and may
+preempt lower-priority pods. See `controller.provider.istio.agent.resources`
+in [`values.yaml`](https://github.com/kubewarden/network-enforcer/blob/main/charts/network-enforcer/values.yaml)
+for the current resource requests and limits.
 
-Override examples:
+The `controller` Deployment has no tolerations by default. Set
+`controller.tolerations` or `global.tolerations` to schedule it onto tainted
+nodes.
+
+### ztunnel log reader
+
+The ztunnel log reader is Network Enforcer's per-node agent, not Istio's own
+`istio-agent` component. It is configured under `controller.provider.istio.agent`.
+The image repository, binary, resource names, and discovery labels use the
+`agent` name; image tags are release-managed with the controller.
+
+On the Istio `ztunnel` chart, set `logAsJson=true` so the agent can read the logs.
+Set `env.AUTHZ_POLICY_INFO_LOGGING=true` so ztunnel logs authorization decisions.
+For monitor mode, set `pilot.env.AMBIENT_ENABLE_DRY_RUN_AUTHORIZATION_POLICY=true`
+on the `istiod` chart with `profile=ambient`.
+
+By default, the controller leader polls each agent pod IP over gRPC on port
+`50052`. Each agent holds up to 10,000 events in memory. New events replace the
+oldest ones when the buffer fills. Restarting the agent clears the buffer.
+A scrape drains the buffer before the agent replies. If the reply is lost, the
+agent cannot send those events again.
+
+#### Log access and security
+
+The log reader runs as root and accepts only
+`/var/log/pods/istio-system_ztunnel-*/ztunnel/*.log` and
+`/var/log/pods/istio-system_ztunnel-*/istio-proxy/*.log`. It mounts only
+`/var/log/pods` read-only using a `hostPath` `Directory` mount. It does
+not mount a ServiceAccount token and has no Kubernetes RBAC permissions.
+The matcher excludes other namespaces, misleading pod names, all other container
+names, and rotated filenames.
+
+The `.log` suffix excludes retained `.log.<timestamp>`, `.log.gz`, and `.log.tmp`
+rotations. An already-open renamed log receives a best-effort one-pass drain;
+writes arriving after that drain and before the producer reopens a matching
+`.log` may be lost. This protects against ordinary tenant log spoofing, not node
+root, privileged writers, or control of trusted ztunnel workloads. A compromised
+log reader can still read other logs exposed by its host mounts. No chart
+NetworkPolicy restricts the agent port.
+
+> [!WARNING]
+> The ztunnel log reader is **not compatible with the restricted Pod Security Standard**.
+> It runs as root and uses hostPath, which also violates baseline Pod Security.
+> The release namespace's admission policy must explicitly permit the required
+> hostPath and root settings (or exempt that namespace); changing only the UID
+> cannot make this workload restricted-compatible. The chart does not change
+> namespace Pod Security labels.
+
+The container uses a read-only root filesystem, drops all capabilities, disables
+privilege escalation, and uses `RuntimeDefault` seccomp. cert-manager's CSI driver
+provides its per-pod mTLS identity.
+
+#### Deployment and transport
+
+Set `controller.provider.istio.agent.enabled: false` to disable only the
+chart-managed DaemonSet. The controller still defaults to authenticated mTLS and
+can ingest from externally managed agents that satisfy the existing namespace,
+discovery-label selector, port, CA, certificate SAN, and client SAN contract.
+Disabling the local DaemonSet does not provision those agents.
+
+Both binaries enable mTLS by default; the chart does not pass redundant enable
+flags. For local plaintext development, both sides must explicitly opt out:
+`--grpc-mtls-enabled=false` on the agent and `--agent-grpc-mtls-enabled=false`
+on the controller. Disabling only one side prevents ingestion. Agent `args` are
+emitted before the chart-owned log matcher, port, certificate directory, and
+client SAN flags, which remain pinned.
+
+### Provider override example
 
 ```yaml
 controller:
