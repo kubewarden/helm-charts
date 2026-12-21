@@ -22,7 +22,7 @@
       "matchManagers": [
         "helm-values",
         "helmfile",
-        "helm-chart"
+        "helmv3"
       ],
       "matchPackageNames": [
         "policy-reporter"
